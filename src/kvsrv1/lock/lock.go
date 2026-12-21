@@ -2,6 +2,7 @@ package lock
 
 import (
 	"6.5840/kvtest1"
+	"6.5840/kvsrv1/rpc"
 )
 
 type Lock struct {
@@ -10,7 +11,8 @@ type Lock struct {
 	// Put and Get.  The tester passes the clerk in when calling
 	// MakeLock().
 	ck kvtest.IKVClerk
-	// You may add code here
+	name string
+	id string
 }
 
 // The tester calls MakeLock() and passes in a k/v clerk; your code can
@@ -20,15 +22,31 @@ type Lock struct {
 // lockname argument; locks with different names should be
 // independent.
 func MakeLock(ck kvtest.IKVClerk, lockname string) *Lock {
-	lk := &Lock{ck: ck}
-	// You may add code here
+	lk := &Lock{ck: ck, name: lockname, id: kvtest.RandValue(8)}
 	return lk
 }
 
 func (lk *Lock) Acquire() {
-	// Your code here
+	for {
+		val, ver, err := lk.ck.Get(lk.name)
+		if err == rpc.ErrNoKey { ver = 0; val = "-" }
+		if val == "-" { 
+			err = lk.ck.Put(lk.name, lk.id, ver)
+			if err == rpc.OK { 
+				return 
+			}
+		}
+	}
 }
 
 func (lk *Lock) Release() {
-	// Your code here
+	for {
+		val, ver, err := lk.ck.Get(lk.name)
+		if err == rpc.ErrNoKey { return }
+		if val != lk.id { return }
+		err = lk.ck.Put(lk.name, "-", ver)
+		if err == rpc.OK {
+			return 
+		}
+	}
 }

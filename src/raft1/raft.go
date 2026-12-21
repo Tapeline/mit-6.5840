@@ -9,17 +9,33 @@ package raft
 
 
 import (
-	//	"bytes"
+	"bytes"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	//	"6.5840/labgob"
+	"fmt"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
 )
 
+const NONE = -1
+
+type Role int
+
+const (
+	LEADER Role = iota
+	CANDIDATE Role = iota
+	FOLLOWER Role = iota
+)
+
+type LogEntry struct {
+	index int
+	term int
+	data interface{}
+}
 
 // A Go object implementing a single Raft peer.
 type Raft struct {
@@ -31,17 +47,22 @@ type Raft struct {
 	// Your data here (3A, 3B, 3C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
+	currentTerm int
+	votedFor int
+	role Role
+	log []LogEntry
+	lastLogIndex int
+	lastLogTerm int
+	lastApplied int
 
+	lastBeat int64
 }
 
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
-
-	var term int
-	var isleader bool
-	// Your code here (3A).
-	return term, isleader
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	return rf.currentTerm, rf.role == LEADER
 }
 
 // save Raft's persistent state to stable storage,
@@ -52,41 +73,41 @@ func (rf *Raft) GetState() (int, bool) {
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.role)
+	rf.persister.Save(w.Bytes(), nil)
 }
 
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 { // bootstrap without any state?
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	if data == nil || len(data) < 1 {
 		return
 	}
-	// Your code here (3C).
-	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var currentTerm int
+	var votedFor int
+	var role Role
+	if d.Decode(&currentTerm) != nil ||
+	   d.Decode(&votedFor) != nil ||
+	   d.Decode(&role) != nil {
+		panic("Config loading error")
+	} else {
+		rf.currentTerm = currentTerm
+		rf.votedFor = votedFor
+		rf.role = role
+	}
 }
 
 // how many bytes in Raft's persisted log?
 func (rf *Raft) PersistBytes() int {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
+	rf.mu.Lock(); defer rf.mu.Unlock()
 	return rf.persister.RaftStateSize()
 }
 
@@ -96,26 +117,94 @@ func (rf *Raft) PersistBytes() int {
 // service no longer needs the log through (and including)
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
+	rf.mu.Lock(); defer rf.mu.Unlock()
 	// Your code here (3D).
 
 }
 
-
-// example RequestVote RPC arguments structure.
-// field names must start with capital letters!
 type RequestVoteArgs struct {
-	// Your data here (3A, 3B).
+	Term int
+	Candidate int
+	LastLogIndex int
+	LastLogTerm int
 }
 
-// example RequestVote RPC reply structure.
-// field names must start with capital letters!
 type RequestVoteReply struct {
-	// Your data here (3A).
+	Term int
+	Ok bool
 }
 
-// example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
-	// Your code here (3A, 3B).
+	rf.mu.Lock(); defer rf.mu.Unlock()			
+	fmt.Printf("[%d] got a vote request ", rf.me)
+	fmt.Println(args)
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.role = FOLLOWER
+		rf.votedFor = NONE
+	}
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm { 
+		reply.Ok = false
+		fmt.Printf("[%d] dead election, dropping\n", rf.me)
+		return
+	}
+	if (rf.votedFor == NONE || rf.votedFor == args.Candidate) && rf.lastLogIndex <= args.LastLogIndex && rf.lastLogTerm <= args.LastLogTerm {
+		rf.votedFor = args.Candidate
+		reply.Ok = true
+		fmt.Printf("[%d] voted for %d\n", rf.me, rf.votedFor)
+		return
+	}
+}
+
+type AppendEntriesArgs struct {
+	Term int
+	LeaderId int
+	PrevLogIndex int
+	PrevLogTerm int
+	Entries []interface{}
+	LeaderCommit int 
+}
+
+type AppendEntriesReply struct {
+	Term int
+	Ok bool
+}
+
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	rf.lastBeat = time.Now().UnixMilli()
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		reply.Ok = false
+		return
+	}
+	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(rf.log) { 
+		reply.Ok = false
+		return
+	}
+	if rf.log[args.PrevLogIndex].term != args.PrevLogTerm {
+		reply.Ok = false
+		return
+	}
+	newLog := rf.log[:args.PrevLogIndex + 1]
+	rf.lastLogIndex = args.PrevLogIndex + 1
+	for _, ent := range args.Entries {
+		newLog = append(newLog, LogEntry{index: rf.lastLogIndex, term: args.Term, data: ent})
+		rf.lastLogIndex++
+	}
+	rf.log = newLog
+	rf.lastLogTerm = args.Term
+	if args.LeaderCommit > rf.lastLogIndex {
+		rf.lastLogIndex = min(args.LeaderCommit, rf.lastLogIndex)
+	}
+	reply.Ok = true
+	reply.Term = rf.currentTerm
+}
+
+func (rf *Raft) apply(msg raftapi.ApplyMsg) {
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -163,27 +252,93 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 // term. the third return value is true if this server believes it is
 // the leader.
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
-
-	// Your code here (3B).
+	rf.mu.Lock(); defer rf.mu.Unlock()
+	if rf.role != LEADER { return -1, -1, false }
 
 
-	return index, term, isLeader
+	return 0,0,rf.role ==LEADER
 }
 
 func (rf *Raft) ticker() {
 	for true {
-
-		// Your code here (3A)
-		// Check if a leader election should be started.
-
-
-		// pause for a random amount of time between 50 and 350
-		// milliseconds.
+		now := time.Now().UnixMilli()
+		rf.mu.Lock()
+		if rf.role != LEADER && now - rf.lastBeat > 1000 {
+			// begin election
+			rf.lastBeat = now
+			fmt.Printf("%d initiates elections\n", rf.me)
+			rf.role = CANDIDATE
+			rf.currentTerm++
+			rf.votedFor = rf.me
+			args := RequestVoteArgs{Term: rf.currentTerm, Candidate: rf.me, LastLogIndex: rf.lastLogIndex, LastLogTerm: rf.lastLogTerm}
+			var wg sync.WaitGroup
+			var votedForMe atomic.Int64
+			votedForMe.Add(1) 
+			for i := range len(rf.peers) {
+				if i == rf.me { continue }
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var reply RequestVoteReply
+					ok := rf.sendRequestVote(i, &args, &reply)
+					if ok && reply.Ok { 
+						votedForMe.Add(1) 
+						fmt.Printf("[%d] got a vote from %d\n", rf.me, i)
+					}
+					rf.mu.Lock()
+					if ok && reply.Term > rf.currentTerm {
+						rf.currentTerm = reply.Term
+						rf.role = FOLLOWER
+					}
+					if votedForMe.Load() > int64(len(rf.peers) / 2) && rf.role == CANDIDATE && rf.currentTerm == args.Term {
+						rf.role = LEADER
+						fmt.Printf("[%d] promoted myself as a leader\n", rf.me)
+					}
+					rf.mu.Unlock()
+				}()
+			} 
+			rf.mu.Unlock()
+			wg.Wait()
+		} else {
+			rf.mu.Unlock()
+		}
 		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+func (rf *Raft) heartbeat() {
+	for {
+		rf.mu.Lock()
+		if rf.role == LEADER {
+			var wg sync.WaitGroup
+			for i := range len(rf.peers) {
+				wg.Add(1)
+				args := AppendEntriesArgs{
+					Term: rf.currentTerm, 
+					Entries: []interface{}{}, 
+					PrevLogIndex: rf.lastLogIndex,
+					PrevLogTerm: rf.lastLogTerm,
+					LeaderCommit: rf.lastLogIndex, 
+				}
+				go func() {
+					defer wg.Done()
+					var reply AppendEntriesReply
+					ok := rf.peers[i].Call("Raft.AppendEntries", &args, &reply)
+					rf.mu.Lock()
+					if ok && reply.Term > rf.currentTerm {
+						rf.currentTerm = reply.Term
+						rf.role = FOLLOWER
+					}
+					rf.mu.Unlock()
+				}()
+			}
+			rf.mu.Unlock()
+			wg.Wait()
+		} else {
+			rf.mu.Unlock()
+		}
+		time.Sleep(time.Duration(200) * time.Millisecond)
 	}
 }
 
@@ -202,6 +357,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.peers = peers
 	rf.persister = persister
 	rf.me = me
+	rf.role = FOLLOWER
+	rf.log = []LogEntry{{index: 0, term: 0, data: nil}}
 
 	// Your initialization code here (3A, 3B, 3C).
 
@@ -210,7 +367,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
-
+	go rf.heartbeat()
 
 	return rf
 }
