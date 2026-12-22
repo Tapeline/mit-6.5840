@@ -1,13 +1,10 @@
 package raft
 
 import (
-	// "fmt"
-	//	"bytes"
-	// "math/rand"
+	"bytes"
 	"sync"
-	/// "time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
@@ -45,20 +42,27 @@ type Raft struct {
 	log                Log[interface{}]
 	replicationTracker replicationTracker
 
-	commitAt    LogIndex
-	lastApplied LogIndex
+	commitAt    LogIndex // where the current commit-mark is
+	lastApplied LogIndex // what was the last command sent to application to really do
+	applyChMu   sync.Mutex
 	applyCh     chan raftapi.ApplyMsg
 }
 
 type replicationTracker struct {
-	sent  []LogIndex
-	acked []LogIndex
+	sent  []LogIndex // latest log index sent over to i-th follower
+	acked []LogIndex // latest log index acked by i-th follower
 }
 
-func newReplicationTracker(peerCount int) replicationTracker {
+func newReplicationTracker(peerCount int, lastLogIndex LogIndex) replicationTracker {
+	sent := make([]LogIndex, peerCount)
+	acked := make([]LogIndex, peerCount)
+	for i := range sent {
+		sent[i] = lastLogIndex
+		acked[i] = 0
+	}
 	return replicationTracker{
-		sent:  make([]LogIndex, peerCount),
-		acked: make([]LogIndex, peerCount),
+		sent:  sent,
+		acked: acked,
 	}
 }
 
@@ -93,21 +97,6 @@ func (rf *Raft) followIfFellBack(incomingTerm TermNo) bool {
 		return true
 	}
 	return false
-}
-
-func callToAll[Args any, Reply any](rf *Raft, meth string, args Args, onReply func(*Reply)) {
-	for i, peer := range rf.peers {
-		if PeerId(i) == rf.me {
-			continue
-		}
-		p := peer // because go hates programmers
-		go func() {
-			var reply Reply
-			if p.Call(meth, &args, &reply) {
-				onReply(&reply)
-			}
-		}()
-	}
 }
 
 // Voting RPC
@@ -210,25 +199,54 @@ func (rf *Raft) ReplicateLog(args *ReplicateLogArgs[interface{}], reply *Replica
 func (rf *Raft) processReplicateLogArgs(args *ReplicateLogArgs[interface{}]) (bool, LogIndex) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	// we don't recognise them as current leader
 	if args.LeaderTerm < rf.currentTerm {
 		return false, 0
 	}
+	// leader ok, not starting an election
 	if args.LeaderTerm == rf.currentTerm {
 		rf.electionTimer.WindUp()
 		rf.role = FOLLOWER
 	}
 	_ = rf.followIfFellBack(args.LeaderTerm)
 
+	// bad replication, should cut earlier
 	if !rf.log.Has(args.PrevLogIndex) {
 		return false, 0
 	}
 	prevLogEntry := rf.log.At(args.PrevLogIndex)
+	// seems that logs are out of sync at that point
 	if prevLogEntry.Term != args.PrevLogTerm {
 		return false, 0
 	}
 
-	rf.log.DiscardFrom(args.PrevLogIndex + 1)
+	// we see that args.PrevLogIndex is the agreement point,
+	// therefore we can safely continue writing from there,
+	// if overwrites will happen --- it's ok, we accept what
+	// our leader says
+	// [ ] [ ] [ ] [ ] [ ] [ ]
+	//              \  /
+	// prevLogIndex /  \ discard that and all that follows
+	// or maybe:
+	// [ ] [ ] [ ] [ ]
+	//              \  ^
+	// prevLogIndex /  \ nothing follows, we are good
+	index := args.PrevLogIndex + 1
+	offset := 0
 	for _, ent := range args.Entries {
+		if !rf.log.Has(index) {
+			break
+		}
+		if rf.log.At(index).Term != ent.Term {
+			rf.log.DiscardFrom(index)
+			break
+		}
+		index++
+		offset++
+	}
+
+	// append new
+	for _, ent := range args.Entries[offset:] {
 		rf.log.Append(ent)
 	}
 
@@ -237,7 +255,7 @@ func (rf *Raft) processReplicateLogArgs(args *ReplicateLogArgs[interface{}]) (bo
 		rf.commitAt = min(args.LeaderCommitAt, lastLogged)
 	}
 
-	return true, lastLogged
+	return true, args.PrevLogIndex + LogIndex(len(args.Entries))
 }
 
 // Decide if replication was successful. If not, return new index to retry, else -1
@@ -261,7 +279,8 @@ func (rf *Raft) tryToPromoteMyself() bool {
 	if hasQuorum && rf.role == CANDIDATE {
 		rf.role = LEADER
 		rf.receivedVotes.Clear()
-		rf.replicationTracker = newReplicationTracker(len(rf.peers))
+		rf.replicationTracker = newReplicationTracker(len(rf.peers), rf.log.LastLoggedIndex())
+		rf.replicationTracker.ackedIndex(rf.me, rf.log.LastLoggedIndex())
 		return true
 	}
 	return false
@@ -294,7 +313,22 @@ func (rf *Raft) maybeStartElections() {
 	}
 
 	rf.mu.Unlock()
-	callToAll(rf, "Raft.RequestVote", args, rf.processRequestVoteReply)
+	rf.requestVotesFromAll(args)
+}
+
+func (rf *Raft) requestVotesFromAll(args RequestVoteArgs) {
+	for i, peer := range rf.peers {
+		if PeerId(i) == rf.me {
+			continue
+		}
+		p := peer // because go hates programmers
+		go func() {
+			var reply RequestVoteReply
+			if p.Call("Raft.RequestVote", &args, &reply) {
+				rf.processRequestVoteReply(&reply)
+			}
+		}()
+	}
 }
 
 // Replication logic
@@ -360,6 +394,10 @@ func (rf *Raft) replicateToAll() {
 
 func (rf *Raft) commitWhatsPossible() {
 	rf.mu.Lock()
+	if rf.role != LEADER {
+		rf.mu.Unlock()
+		return
+	}
 	latestCommittable := rf.findLatestIndexHavingQuorum()
 	if latestCommittable == rf.commitAt {
 		rf.mu.Unlock()
@@ -392,6 +430,7 @@ func (rf *Raft) findLatestIndexHavingQuorum() LogIndex {
 }
 
 func (rf *Raft) applyCommittedEntries() {
+	rf.applyChMu.Lock()
 	rf.mu.Lock()
 	var toSend []raftapi.ApplyMsg
 	for rf.lastApplied < rf.commitAt {
@@ -408,18 +447,18 @@ func (rf *Raft) applyCommittedEntries() {
 			rf.applyCh <- msg
 		}
 	}
+	rf.applyChMu.Unlock()
 }
 
-// Save Raft's persistent state to stable storage
+// Persistence
+
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.log.From(0))
+	rf.persister.Save(w.Bytes(), nil)
 }
 
 // restore previously persisted state.
@@ -427,22 +466,25 @@ func (rf *Raft) readPersist(data []byte) {
 	if data == nil || len(data) < 1 { // bootstrap without any state?
 		return
 	}
-	// Your code here (3C).
-	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var currentTerm TermNo
+	var votedFor PeerId
+	var log []LogEntry[interface{}]
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&log) != nil {
+		panic("some crap in storage")
+	} else {
+		rf.currentTerm = currentTerm
+		rf.votedFor = votedFor
+		rf.log = NewLog[interface{}]()
+		for _, ent := range log {
+			rf.log.Append(ent)
+		}
+	}
 }
 
-// how many bytes in Raft's persisted log?
 func (rf *Raft) PersistBytes() int {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -505,6 +547,9 @@ func Make(
 	rf.commitAt = 0
 	rf.applyCh = applyCh
 	rf.readPersist(persister.ReadRaftState())
+	if !rf.log.Has(0) {
+		rf.log.Append(LogEntry[interface{}]{})
+	}
 	rf.electionTimer.WindUp()
 	go rf.loop()
 	return rf

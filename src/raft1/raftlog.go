@@ -10,7 +10,7 @@ type LogEntry[T any] struct {
 }
 
 func NewLog[T any]() Log[T] {
-	return Log[T]{[]LogEntry[T]{{Term: 0}}}
+	return Log[T]{[]LogEntry[T]{}}
 }
 
 func (l *Log[T]) LastLoggedTerm() TermNo {
