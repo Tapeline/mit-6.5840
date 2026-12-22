@@ -2,36 +2,40 @@ package raft
 
 import "sync"
 
-type IntSet struct {
+type Set[T comparable] struct {
 	mu    sync.RWMutex
-	items map[int]struct{}
+	items map[T]struct{}
 }
 
-func MakeIntSet() IntSet {
-	return IntSet{items: make(map[int]struct{})}
+func NewSet[T comparable]() Set[T] {
+	return Set[T]{items: make(map[T]struct{})}
 }
 
-func (s *IntSet) Add(i int) {
+func (s *Set[T]) Add(t T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.items[i] = struct{}{}
+	s.items[t] = struct{}{}
 }
 
-func (s *IntSet) Remove(i int) {
+func (s *Set[T]) Remove(t T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.items, i)
+	delete(s.items, t)
 }
 
-func (s *IntSet) Has(i int) bool {
+func (s *Set[T]) Has(t T) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.items[i]
+	_, ok := s.items[t]
 	return ok
 }
 
-func (s *IntSet) Len() int {
+func (s *Set[T]) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.items)
+}
+
+func (s *Set[T]) Clear() {
+	s.items = make(map[T]struct{})
 }
