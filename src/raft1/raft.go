@@ -94,6 +94,7 @@ func (rf *Raft) followIfFellBack(incomingTerm TermNo) bool {
 		rf.votedFor = NO_PEER
 		rf.receivedVotes.Clear()
 		rf.electionTimer.WindUp()
+		rf.persist()
 		return true
 	}
 	return false
@@ -137,6 +138,7 @@ func (rf *Raft) processRequestVoteArgs(args *RequestVoteArgs) bool {
 				rf.log.LastLoggedIndex() <= args.LastLoggedIndex
 	if iCanVoteForThem && iApproveOfTheirLog {
 		rf.votedFor = args.Candidate
+		rf.persist()
 		rf.electionTimer.WindUp()
 		return true
 	} else {
@@ -249,6 +251,7 @@ func (rf *Raft) processReplicateLogArgs(args *ReplicateLogArgs[interface{}]) (bo
 	for _, ent := range args.Entries[offset:] {
 		rf.log.Append(ent)
 	}
+	rf.persist()
 
 	lastLogged := rf.log.LastLoggedIndex()
 	if args.LeaderCommitAt > rf.commitAt {
@@ -297,6 +300,7 @@ func (rf *Raft) maybeStartElections() {
 	rf.receivedVotes.Clear()
 	rf.receivedVotes.Add(rf.me)
 	rf.currentTerm++
+	rf.persist()
 	rf.electionTimer.WindUp()
 	args := RequestVoteArgs{
 		Candidate:       rf.me,
@@ -513,6 +517,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 		Term: term,
 		Data: command,
 	})
+	rf.persist()
 	rf.mu.Unlock()
 	rf.replicateToAll()
 	return int(index), int(term), true
